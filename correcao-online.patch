@@ -1,0 +1,69 @@
+From af850660ece289df7b8cd34be86967abb398e05a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 00:15:30 +0000
+Subject: [PATCH] Corrige modo online fora do Claude: sala alternativa via MQTT
+ quando window.claude nao existe
+
+---
+ index.html | 42 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/index.html b/index.html
+index f0c8e4a..766e32e 100644
+--- a/index.html
++++ b/index.html
+@@ -370,11 +370,49 @@ function netTick(dt){
+ async function leave(){if(room){try{await room.leave()}catch(e){}}room=null;rmap={};dcs={};rem=[]}
+ function begin(){if(!ownR(raceI)){raceI=0;S.race=0;raceUI();toast('Raça bloqueada: jogando de Humano')}MP=MAPS[mapK];init();st='play';ambStart();mq('g',1);$('menu').style.display='none';toast(MP.n+' · '+RACES[raceI][0])}
+ $('play').onclick=async()=>{await leave();online=false;mapK=vote;begin()};
++// ===== Sala online alternativa =====
++// Usada só quando window.claude.use('room') não está disponível (ex.: GitHub Pages).
++// Mesma interface do sistema original: join(nome) -> { presence(), peers(), onPeers(), leave() }.
++// Transporte: MQTT sobre WebSocket seguro em brokers públicos (não precisa de conta nem chave).
++const ZR_BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081'];
++const ZR_MQTT=['https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js','https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'];
++function fbLoad(){if(window.mqtt)return Promise.resolve(window.mqtt);return new Promise((ok,no)=>{let i=0;const next=()=>{if(i>=ZR_MQTT.length)return no(new Error('conector online indisponível'));const s=document.createElement('script');s.src=ZR_MQTT[i++];s.onload=()=>window.mqtt?ok(window.mqtt):next();s.onerror=()=>{s.remove();next()};document.head.appendChild(s)};next()})}
++async function fbRoom(){try{await fbLoad()}catch(e){return null}return{join:fbJoin}}
++async function fbJoin(name){
++ const urls=window.ZR_TEST_BROKERS||ZR_BROKERS,me=Math.random().toString(36).slice(2,8)+Date.now().toString(36).slice(-4),topic='apollosansung-stack/zumbi-royale/v1/'+name;
++ const mine={},sent={},others=new Map(),subs=new Set();let cl=null,dirty=false,closed=false,tm=null,nt=0,fullAt=0;
++ const send=o=>{if(cl&&cl.connected)try{cl.publish(topic,JSON.stringify(o),{qos:0})}catch(e){}};
++ const snap=()=>{const L=[{peer:me,by:null,isMe:true,sameTab:true,kind:'viewer',guest:false,presence:{...mine},updatedAt:Date.now()}];for(const [id,o] of others)L.push({peer:id,by:null,isMe:false,sameTab:false,kind:'viewer',guest:false,presence:o.pr,updatedAt:o.t});return L};
++ const notify=()=>{if(nt||closed)return;nt=setTimeout(()=>{nt=0;const ps=snap();for(const f of subs)try{f({peers:ps,joined:[],left:[],updated:[]})}catch(e){}},200)};
++ const diff=()=>{const d={};for(const k in mine){const v=JSON.stringify(mine[k]);if(sent[k]!==v){d[k]=mine[k];sent[k]=v}}for(const k in sent)if(!(k in mine)){d[k]=null;delete sent[k]}return d};
++ const pubFull=()=>{for(const k in mine)sent[k]=JSON.stringify(mine[k]);send({t:'f',p:me,d:mine});fullAt=Date.now()};
++ const onMsg=(tp,buf)=>{if(tp!==topic)return;let m;try{m=JSON.parse(buf.toString())}catch(e){return}if(!m||typeof m.p!=='string'||m.p===me)return;const now=Date.now();
++  if(m.t==='bye'){if(others.delete(m.p))notify();return}
++  let o=others.get(m.p);const nw=!o;if(!o){o={pr:{},t:now,seen:now};others.set(m.p,o)}o.seen=now;
++  if((m.t==='f'||m.t==='d')&&m.d&&typeof m.d==='object'){const pr=m.t==='f'?{}:{...o.pr};for(const k in m.d){if(k==='__proto__')continue;if(m.d[k]===null)delete pr[k];else pr[k]=m.d[k]}o.pr=pr;o.t=now}
++  if(m.t==='h')pubFull();if(nw&&m.t==='d')send({t:'h',p:me});
++  if(nw||m.t==='f'||m.t==='d')notify()};
++ await new Promise((ok,no)=>{let i=0;const tryNext=()=>{if(closed)return;if(i>=urls.length)return no(new Error('sem conexão com o servidor da sala'));
++  const c=window.mqtt.connect(urls[i++],{clientId:'zr_'+me+'_'+Math.random().toString(36).slice(2,6),clean:true,connectTimeout:5000,reconnectPeriod:2000,keepalive:30,will:{topic,payload:JSON.stringify({t:'bye',p:me}),qos:0,retain:false}});
++  let done=false;const fail=()=>{if(done)return;done=true;clearTimeout(to);try{c.end(true)}catch(e){}tryNext()},to=setTimeout(fail,6500);
++  c.on('error',()=>{if(!done)fail()});c.on('message',onMsg);
++  c.on('connect',()=>{if(done){send({t:'h',p:me});pubFull();return}c.subscribe(topic,{qos:0},err=>{if(err)return fail();if(done)return;done=true;clearTimeout(to);cl=c;ok()})})};tryNext()});
++ send({t:'h',p:me});pubFull();
++ tm=setInterval(()=>{const now=Date.now();if(dirty){dirty=false;const d=diff();if(Object.keys(d).length)send({t:'d',p:me,d})}
++  if(now-fullAt>1500)pubFull();let ch=false;for(const [id,o] of others)if(now-o.seen>5000){others.delete(id);ch=true}if(ch)notify()},66);
++ return{
++  presence:async patch=>{if(closed)throw new Error('sala fechada');for(const k in patch){if(k==='__proto__')continue;if(patch[k]===null)delete mine[k];else mine[k]=patch[k]}dirty=true},
++  peers:snap,
++  onPeers:f=>{subs.add(f);Promise.resolve().then(()=>{if(subs.has(f)){const ps=snap();f({peers:ps,joined:ps,left:[],updated:[]})}});return()=>subs.delete(f)},
++  connected:()=>!!(cl&&cl.connected),
++  leave:async()=>{if(closed)return;closed=true;clearInterval(tm);clearTimeout(nt);send({t:'bye',p:me});const c=cl;setTimeout(()=>{try{c.end(true)}catch(e){}},150);others.clear();subs.clear()}
++ }}
+ $('onl').onclick=async()=>{
+  const ol=$('ol'),b=$('onl');b.disabled=true;ol.textContent='Conectando…';
+  try{
+-  const c=window.claude?await window.claude.use('room'):null;
+-  if(!c){ol.textContent='Online indisponível aqui: abra o link logado no Claude, e seus amigos precisam ter acesso ao jogo.';return}
++  let c=window.claude?await window.claude.use('room'):null;
++  if(!c)c=await fbRoom();
++  if(!c){ol.textContent='Online indisponível: não foi possível conectar ao servidor da sala. Verifique sua internet (no Claude, abra o link logado e com acesso ao jogo).';return}
+   await leave();
+   nick=($('nick').value.trim()||'Jogador').slice(0,12);
+   rcode=($('code').value.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'').slice(0,20))||$('rooms').value;
+-- 
+2.43.0
+
